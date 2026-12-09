@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>yama — pixel sushi counter</title>
+<meta name="claude:search" content="A small pixel-art arcade game set in a Japanese grab-and-go sushi market. Players pick sushi from a glass display case onto a tray and hand it to customers before their patience runs out, earning tips and streaks during a 90-second shift. Retro 16-bit style shop with a sake wall, sushi fridge and wishing tree, like a cooking or restaurant-management game.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;background:#141a2e;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{image-rendering:pixelated;image-rendering:crisp-edges;cursor:pointer;box-shadow:0 0 0 4px #0b0f1c,0 16px 48px #000a;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c" width="480" height="300"></canvas>
+<script>
+// =====================================================================
+//  yama — pixel sushi counter (West L.A. store edition)
+// =====================================================================
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 480, H = 300;
+ctx.imageSmoothingEnabled = false;
+function fit() {
+  let s = Math.min(innerWidth / W, innerHeight / H) * 0.96;
+  if (s >= 1) s = Math.floor(s * 2) / 2;
+  cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
+}
+addEventListener('resize', fit); fit();
+
+const FONT = "'Press Start 2P', monospace";
+function text(str, x, y, col = '#fff', size = 8, align = 'left', shadow = null) {
+  ctx.font = `${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'top';
+  if (shadow) { ctx.fillStyle = shadow; ctx.fillText(str, Math.round(x) + 1, Math.round(y) + 1); }
+  ctx.fillStyle = col; ctx.fillText(str, Math.round(x), Math.round(y));
+}
+const rect = (x, y, w, h, c, g = ctx) => { g.fillStyle = c; g.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h)); };
+const spr = (c, x, y, s = 1) => ctx.drawImage(c, Math.round(x), Math.round(y), c.width * s, c.height * s);
+
+// ---------- deterministic rng ----------
+function rng(seed) {
+  return () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+const pickR = (r, a) => a[Math.floor(r() * a.length)];
+const pick = a => a[Math.floor(Math.random() * a.length)];
+function shade(hex, f) {
+  const n = parseInt(hex.slice(1, 7), 16);
+  const ch = v => Math.max(0, Math.min(255, Math.round(v * f)));
+  return '#' + [n >> 16, (n >> 8) & 255, n & 255].map(v => ch(v).toString(16).padStart(2, '0')).join('');
+}
+
+// ---------- pixel buffer helpers (procedural sprites) ----------
+function Buf(w, h) {
+  const a = new Array(w * h).fill(null);
+  return { w, h, a,
+    set(x, y, c) { x = Math.floor(x); y = Math.floor(y); if (c && x >= 0 && y >= 0 && x < w && y < h) a[y * w + x] = c; } };
+}
+const inE = (x, y, cx, cy, rx, ry) => ((x + .5 - cx) / rx) ** 2 + ((y + .5 - cy) / ry) ** 2 <= 1;
+function fillE(b, cx, cy, rx, ry, f) {
+  for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++)
+    if (inE(x, y, cx, cy, rx, ry)) b.set(x, y, typeof f === 'function' ? f(x, y, (x + .5 - cx) / rx, (y + .5 - cy) / ry) : f);
+}
+function fillR(b, x0, y0, w, h, f) {
+  for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++)
+    b.set(x, y, typeof f === 'function' ? f(x, y, (x - x0) / w, (y - y0) / h) : f);
+}
+function outline(b, col) {
+  const o = b.a.slice();
+  const n = (xx, yy) => xx >= 0 && yy >= 0 && xx < b.w && yy < b.h && o[yy * b.w + xx];
+  for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++)
+    if (!o[y * b.w + x] && (n(x - 1, y) || n(x + 1, y) || n(x, y - 1) || n(x, y + 1))) b.set(x, y, col);
+}
+function toCanvas(b) {
+  const c = document.createElement('canvas'); c.width = b.w; c.height = b.h;
+  const g = c.getContext('2d');
+  for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++) { const v = b.a[y * b.w + x]; if (v) { g.fillStyle = v; g.fillRect(x, y, 1, 1); } }
+  return c;
+}
+function mk(rows, pal) {
+  const b = Buf(Math.max(...rows.map(r => r.length)), rows.length);
+  rows.forEach((r, j) => [...r].forEach((ch, i) => b.set(i, j, pal[ch])));
+  return toCanvas(b);
+}
+
+// ---------- sushi generators ----------
+const RICE = ['#fbf8ee', '#efe8d6', '#ddd2b8', '#c9bc9e'];
+function riceFn(r) {
+  return (x, y, nx, ny) => {
+    let c = ny > .45 ? RICE[2] : ny > -.1 ? RICE[1] : RICE[0];
+    if (nx > .7 && ny > 0) c = RICE[3];
+    const q = r();
+    if (q < .16) c = RICE[0]; else if (q < .24) c = RICE[2];
+    return c;
+  };
+}
+const FISH = {
+  salmon: { base: '#f47a3c', hi: '#ffb48c', sh: '#c9561f', st: '#ffd7bd', stripe: 5 },
+  bluefin: { base: '#b51f3a', hi: '#e45a6e', sh: '#7a1024', st: '#cc3a52', stripe: 9 },
+  scallop: { base: '#f2e3cb', hi: '#fffaf0', sh: '#d3bb98', st: '#e7d4b6', stripe: 0 },
+};
+function nigiri(w, kind) {
+  const h = Math.round(w * .75), b = Buf(w, h), r = rng(w * 31 + kind.length), f = FISH[kind];
+  const cx = w / 2;
+  fillE(b, cx, h * .68, w * .38, h * .2, riceFn(r));
+  const scal = kind === 'scallop';
+  const fy = h * .44, rx = scal ? w * .3 : w * .45, ry = scal ? h * .25 : h * .19;
+  fillE(b, cx, fy, rx, ry, (x, y, nx, ny) => {
+    if (ny < -.55 && nx < .5) return f.hi;
+    if (ny > .5 || nx > .72) return f.sh;
+    if (f.stripe && ((x * .9 + y * 1.5) % f.stripe) < 1.3) return f.st;
+    if (scal && nx * nx + ny * ny > .3 && Math.abs((Math.atan2(ny, nx) * 4 / Math.PI) % 1) < .15) return f.st;
+    return f.base;
+  });
+  b.set(cx - rx * .45, fy - ry * .45, '#fff'); b.set(cx - rx * .45 + 1, fy - ry * .45, '#fff');
+  if (w >= 30) b.set(cx - rx * .3, fy - ry * .55, '#fff');
+  outline(b, '#3b2218');
+  return toCanvas(b);
+}
+function roll(w, kind) {
+  const h = Math.round(w * .75), b = Buf(w, h), r = rng(w * 17 + kind.length * 3);
+  const cx = w / 2, cy = h / 2 + .5, R = Math.min(w * .44, h * .47);
+  fillE(b, cx, cy, R * 1.04, R, (x, y, nx, ny) => {
+    const q = r();
+    if (kind === 'cali' && q < .2) return q < .1 ? '#ff6a1a' : '#ff9440';
+    if (kind === 'lemon' && q < .06) return '#222';
+    let c = nx + ny > .7 ? RICE[2] : nx + ny < -.6 ? RICE[0] : RICE[1];
+    if (q > .85) c = RICE[0];
+    return c;
+  });
+  fillE(b, cx, cy, R * .62, R * .6, '#1d2b24');
+  fillE(b, cx, cy, R * .52, R * .5, () => r() < .2 ? RICE[0] : RICE[1]);
+  if (kind === 'cali') {
+    fillE(b, cx - R * .12, cy - R * .08, R * .26, R * .2, (x, y) => (x + y) % 3 === 0 ? '#ffd2c6' : '#ff7f6a');
+    fillE(b, cx + R * .2, cy + R * .12, R * .2, R * .17, (x, y, nx, ny) => ny < -.2 ? '#a9d66b' : '#6fa03a');
+    fillE(b, cx - R * .1, cy + R * .27, R * .14, R * .1, '#cde98e');
+  } else {
+    // signature lemon roll: salmon draped on top + a thin lemon slice
+    fillE(b, cx, cy - R * .25, R * 1.06, R * .66, (x, y, nx, ny) => {
+      if (ny > .55) return null;
+      if (ny < -.6 && nx < .3) return '#ffb48c';
+      if (((x * .9 + y * 1.5) % 5) < 1.3) return '#ffd7bd';
+      return nx > .7 ? '#c9561f' : '#f47a3c';
+    });
+    const lx = cx + R * .18, ly = cy - R * .42, lr = R * .42;
+    fillE(b, lx, ly, lr, lr * .8, (x, y, nx, ny) => {
+      const d = nx * nx + ny * ny;
+      if (d > .78) return '#e8b70f';
+      if (d > .62 || d < .05) return '#fff4c4';
+      const a = Math.atan2(ny, nx) / (Math.PI / 4);
+      return Math.abs(a - Math.round(a)) < .12 ? '#fff4c4' : '#ffe14a';
+    });
+    b.set(cx - R * .5, cy - R * .5, '#fff');
+  }
+  outline(b, '#1a1a1a');
+  return toCanvas(b);
+}
+function ikura(w) {
+  const h = Math.round(w * .75), b = Buf(w, h), r = rng(w * 13);
+  const x0 = Math.round(w * .14), x1 = Math.round(w * .86), y0 = Math.round(h * .42), y1 = Math.round(h * .92);
+  fillR(b, x0, y0, x1 - x0, y1 - y0, (x, y, fx) => {
+    if (fx < .08) return '#3a5046';
+    if (fx > .85) return '#121c17';
+    if (Math.floor(fx * 9) % 3 === 0 && r() < .6) return '#24352c';
+    return '#1d2b24';
+  });
+  fillR(b, x0 + 1, y0, x1 - x0 - 2, 1, '#e9e2cc');
+  fillE(b, w * .74, h * .38, w * .12, h * .09, (x, y, nx) => nx < 0 ? '#8cc152' : '#5e9a2e');
+  const br = Math.max(1.4, w * .055), pts = [];
+  for (let i = 0; i < 40; i++) {
+    const px = x0 + br + r() * (x1 - x0 - br * 2), dx = (px - w / 2) / ((x1 - x0) / 2);
+    const top = h * .44 - (1 - dx * dx) * h * .26;
+    pts.push([px, top + r() * (h * .44 - top)]);
+  }
+  pts.sort((a, b) => b[1] - a[1]);
+  for (const [px, py] of pts) {
+    fillE(b, px, py, br, br, (x, y, nx, ny) => ny > .3 ? '#c4370b' : '#ff5a1f');
+    b.set(px - br * .4, py - br * .4, '#ffe9cf');
+  }
+  outline(b, '#1a1a1a');
+  return toCanvas(b);
+}
+const genSushi = w => [nigiri(w, 'salmon'), nigiri(w, 'bluefin'), nigiri(w, 'scallop'), roll(w, 'cali'), roll(w, 'lemon'), ikura(w)];
+const ITEMS = [
+  { n: 'SALMON', p: 6 }, { n: 'BLUEFIN', p: 8 }, { n: 'HOTATE', p: 7 },
+  { n: 'CALI', p: 5 }, { n: 'LEMON', p: 7 }, { n: 'IKURA', p: 9 },
+];
+const SUSHI_L = genSushi(44), SUSHI_M = genSushi(28), SUSHI_S = genSushi(20);
+
+// ---------- small icons ----------
+const HEART = mk([".rr...rr.", "rHHr.rrrr", "rHrrrrrrr", "rrrrrrrrr", ".rrrrrrr.", "..rrrrr..", "...rrr...", "....r...."], { r: '#e23b3b', H: '#ff9a9a' });
+const HEART_OFF = mk([".kk...kk.", "kKKk.kkkk", "kKkkkkkkk", "kkkkkkkkk", ".kkkkkkk.", "..kkkkk..", "...kkk...", "....k...."], { k: '#3a4466', K: '#4d5a85' });
+
+// ---------- customers ----------
+const HAIR = ['#2a1d17', '#4a2f20', '#141414', '#8a5a2b', '#d9b44a', '#7a7a7a', '#b8452f', '#3b2a4a'];
+const SKIN = ['#f6d5b8', '#e8b48e', '#c98d62', '#9a6440', '#6e4630', '#f0c9a0'];
+const SHIRT = ['#3a6fd8', '#e05a8a', '#41a36b', '#f0a030', '#7a5ad8', '#ececec', '#2d3a5a', '#d84a3a', '#2fa3a3', '#c9b48a'];
+function makePerson(seed) {
+  const r = rng(seed), w = 38, h = 58, b = Buf(w, h);
+  const skin = pickR(r, SKIN), skS = shade(skin, .82), hair = pickR(r, HAIR), hairS = shade(hair, .7), hairH = shade(hair, 1.35);
+  const shirt = pickR(r, SHIRT), shS = shade(shirt, .75), shH = shade(shirt, 1.15);
+  const style = pickR(r, ['short', 'long', 'bun', 'cap', 'beanie', 'bob', 'short', 'long']);
+  const glasses = r() < .3, hoodie = r() < .35, bag = r() < .35;
+  const cx = 19, cy = 19;
+  for (let y = 37; y < h; y++) {
+    const hw = Math.min(17, 9 + (y - 37) * 2.5);
+    for (let x = Math.ceil(cx - hw); x < cx + hw; x++) {
+      const fx = (x - (cx - hw)) / (hw * 2);
+      b.set(x, y, fx > .82 ? shS : fx < .12 ? shH : shirt);
+    }
+  }
+  for (let y = 44; y < h; y++) { b.set(cx - 10, y, shS); b.set(cx + 10, y, shS); }
+  if (hoodie) {
+    fillE(b, cx, 38, 11, 4, shS); fillE(b, cx, 37.5, 8, 2.5, shade(shirt, .6));
+    for (let y = 40; y < 48; y++) { b.set(cx - 3, y, '#f4f4f4'); b.set(cx + 3, y, '#f4f4f4'); }
+  } else {
+    for (let i = 0; i < 4; i++) { b.set(cx - 3 + i, 37 + i, skS); b.set(cx + 3 - i, 37 + i, skS); for (let x = cx - 3 + i + 1; x < cx + 3 - i; x++) b.set(x, 37 + i, skin); }
+  }
+  if (bag) for (let y = 37; y < h; y++) b.set(cx - 9 + Math.round((y - 37) * .75), y, '#6b4a2b');
+  if (style === 'long') fillE(b, cx, 25, 12.5, 17, (x, y, nx) => nx > .5 ? hairS : hair);
+  if (style === 'bob') fillE(b, cx, 21, 12.5, 12, (x, y, nx) => nx > .5 ? hairS : hair);
+  fillR(b, cx - 3, 29, 6, 9, (x) => x > cx ? skS : skin);
+  fillE(b, cx, cy, 10, 11, (x, y, nx, ny) => nx > .55 || ny > .8 ? skS : skin);
+  b.set(cx - 10, cy + 1, skin); b.set(cx - 10, cy + 2, skS); b.set(cx + 10, cy + 1, skS); b.set(cx + 10, cy + 2, skS);
+  const longish = style === 'long' || style === 'bob';
+  fillE(b, cx, cy - 2, 11.5, 11, (x, y, nx, ny) => {
+    const bang = 12 + ((x * 7) % 3 === 0 ? 1 : 0);
+    if (y < bang || x < cx - 8 || x > cx + 8) return y < (longish ? 26 : 19) ? (ny < -.6 && nx < 0 ? hairH : nx > .5 ? hairS : hair) : null;
+    return null;
+  });
+  if (style === 'bun') { fillE(b, cx, 4, 4.5, 4, (x, y, nx) => nx > .3 ? hairS : hair); b.set(cx - 2, 2, hairH); }
+  if (style === 'cap' || style === 'beanie') {
+    const cap = pickR(r, ['#c62f2f', '#1f2a4a', '#2f6b3f', '#f0a030', '#ececec']);
+    fillE(b, cx, cy - 3, 11.5, 10, (x, y, nx) => y < cy - 5 ? (nx > .5 ? shade(cap, .75) : (style === 'beanie' && x % 2 ? shade(cap, .88) : cap)) : null);
+    if (style === 'cap') { fillR(b, cx - 2, cy - 6, 15, 2, shade(cap, .7)); b.set(cx, 8, '#fff'); }
+    else fillE(b, cx, 6, 2.5, 2.5, '#fff');
+  }
+  const ey = cy + 1;
+  for (const ex of [cx - 4, cx + 4]) {
+    fillR(b, ex - 1, ey - 1, 2, 3, '#1b1b24'); b.set(ex - 1, ey - 1, '#fff');
+    b.set(ex - 2, ey - 3, hairS); b.set(ex - 1, ey - 3, hairS); b.set(ex, ey - 3, hairS);
+  }
+  b.set(cx - 7, ey + 3, '#f28b8b'); b.set(cx - 6, ey + 3, '#f28b8b'); b.set(cx + 6, ey + 3, '#e57b7b'); b.set(cx + 7, ey + 3, '#e57b7b');
+  b.set(cx, ey + 2, skS);
+  fillR(b, cx - 2, ey + 5, 4, 1, shade(skin, .6)); b.set(cx - 3, ey + 4, shade(skin, .6)); b.set(cx + 2, ey + 4, shade(skin, .6));
+  if (glasses) {
+    for (const ex of [cx - 4, cx + 4]) {
+      for (let i = -3; i < 3; i++) { b.set(ex + i, ey - 2, '#222'); b.set(ex + i, ey + 2, '#222'); }
+      for (let j = -1; j <= 1; j++) { b.set(ex - 3, ey + j, '#222'); b.set(ex + 2, ey + j, '#222'); }
+    }
+    b.set(cx, ey - 1, '#222');
+  }
+  outline(b, '#1e1b2a');
+  return toCanvas(b);
+}
+
+// ---------- background: the West L.A. store ----------
+function mountainLogo(g, x, y, h, snowFrac = .38) {
+  for (let r = 0; r < h; r++) for (let dx = -r; dx <= r; dx++) {
+    const snowLine = h * snowFrac + (h > 10 && Math.abs(dx) % 3 === 0 ? 1 : 0);
+    let c = r < snowLine ? (dx > 0 ? '#d4dbe8' : '#ffffff') : (dx > 0 ? '#a8261f' : '#e2443a');
+    if (r === h - 1) c = '#7d1b16';
+    g.fillStyle = c; g.fillRect(x + dx, y + r, 1, 1);
+  }
+}
+const BG = document.createElement('canvas'); BG.width = W; BG.height = H;
+function drawBG() {
+  const g = BG.getContext('2d'), R = (x, y, w, h, c) => rect(x, y, w, h, c, g), r = rng(2022);
+  g.font = `8px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'top';
+  // ceiling + wall
+  R(0, 20, W, 12, '#232c48'); for (let x = 30; x < W; x += 80) { R(x, 27, 40, 3, '#fff6d8'); R(x - 2, 30, 44, 1, '#3a4466'); }
+  for (let y = 32; y < 168; y++) R(0, y, W, 1, y < 100 ? '#f1e8d6' : '#ebe0ca');
+  for (let x = 0; x < W; x += 24) R(x, 32, 1, 136, '#e2d5bb');
+
+  // ---- sake wall (left) ----
+  R(4, 52, 112, 116, '#4a2f1d'); R(6, 54, 108, 114, '#5e3c26');
+  for (let x = 6; x < 114; x += 6) R(x, 54, 1, 114, '#56371f');
+  const glass = ['#2f6b3f', '#245a35', '#6b3a1a', '#4f2a12', '#cfe3e8', '#2c4f8a', '#f2efe6', '#1d1d1d', '#7a2a4a'];
+  const labels = ['#f6f2e6', '#c62f2f', '#e9c46a', '#ffffff', '#1f2a4a', '#f0d9a8'];
+  [80, 107, 134, 161].forEach(sy => {
+    let x = 9;
+    while (x < 108) {
+      const bw = 5 + Math.floor(r() * 3), bh = 15 + Math.floor(r() * 8), col = pickR(r, glass);
+      if (x + bw > 111) break;
+      const nh = 4 + Math.floor(r() * 3), nx = x + Math.floor(bw / 2) - 1;
+      R(x, sy - bh, bw, bh, col);
+      R(nx, sy - bh - nh, 3, nh, col);
+      R(nx, sy - bh - nh - 2, 3, 2, pickR(r, ['#c9a227', '#1d1d1d', '#c62f2f', '#f2efe6']));
+      R(x + 1, sy - bh + 1, 1, bh - 3, shade(col, 1.6));
+      R(x + bw - 1, sy - bh, 1, bh, shade(col, .65));
+      const lc = pickR(r, labels); R(x, sy - Math.round(bh * .65), bw, Math.round(bh * .4), lc);
+      R(x + 1, sy - Math.round(bh * .55), bw - 2, 1, lc === '#ffffff' || lc === '#f6f2e6' ? '#1d1d1d' : '#fff');
+      if (r() < .5) R(x + 2, sy - Math.round(bh * .45), 1, 3, '#c62f2f');
+      x += bw + 1 + (r() < .15 ? 3 : 0);
+    }
+    R(6, sy, 108, 3, '#9a6a44'); R(6, sy, 108, 1, '#c08a5c'); R(6, sy + 3, 108, 1, '#3a2414');
+    for (let tx = 12; tx < 110; tx += 21) { R(tx, sy + 1, 9, 5, '#ffe14a'); R(tx + 1, sy + 3, 6, 1, '#8a6a00'); }
+  });
+  // SAKE sign + sugidama (cedar ball)
+  R(30, 37, 60, 13, '#1f2a4a'); R(31, 38, 58, 11, '#c62f2f'); R(32, 39, 56, 9, '#1f2a4a');
+  g.fillStyle = '#f6f2e6'; g.fillText('SAKE', 60, 40);
+  R(104, 32, 1, 8, '#3a2414');
+  for (let y = -6; y <= 6; y++) for (let x = -6; x <= 6; x++) if (x * x + y * y <= 36) R(104 + x, 46 + y, 1, 1, (x + y) % 3 === 0 ? '#3f6b2a' : x > 2 ? '#4a7a30' : '#6a9a3e');
+
+  // ---- open grab-and-go sushi fridge (center) ----
+  const fx = 124, fw = 232;
+  R(fx - 2, 48, fw + 4, 120, '#1f2a4a');
+  R(fx, 50, fw, 7, '#2d3756'); R(fx, 56, fw, 1, '#ffffff');
+  for (let y = 57; y < 168; y++) { const t = (y - 57) / 111; R(fx + 4, y, fw - 8, 1, t < .5 ? '#e3f3f7' : t < .8 ? '#d4ecf2' : '#c6e2ea'); }
+  R(fx, 57, 4, 111, '#2d3756'); R(fx + fw - 4, 57, 4, 111, '#2d3756');
+  const packCol = [['#f47a3c', '#ffd7bd'], ['#b51f3a', '#e45a6e'], ['#f2e3cb', '#fffaf0'], ['#86b84a', '#ff8f7a'], ['#f47a3c', '#ffe14a'], ['#ff5a1f', '#1d2b24'], ['#ffcf3a', '#1d2b24'], ['#e8a0b0', '#fff']];
+  [84, 110, 136, 162].forEach(sy => {
+    let x = fx + 7;
+    while (x + 20 < fx + fw - 6) {
+      if (r() < .12) { x += 12; continue; }
+      const [c1, c2] = pickR(r, packCol), tw = 20;
+      R(x, sy - 9, tw, 9, '#141414'); R(x, sy - 9, tw, 1, '#3a3a3a'); R(x + 1, sy - 1, tw - 2, 1, '#000');
+      for (let k = 0; k < 3; k++) { const px = x + 2 + k * 5; R(px, sy - 6, 4, 4, '#f4efe1'); R(px, sy - 8, 4, 3, c1); R(px, sy - 8, 2, 1, c2); }
+      R(x + 17, sy - 7, 2, 4, '#d12a2a'); R(x + 17, sy - 7, 1, 1, '#ff7a7a');
+      R(x - 1, sy - 11, tw + 2, 1, '#ffffffcc'); R(x + 2, sy - 10, 6, 1, '#ffffff88');
+      if (r() < .35) { R(x + 12, sy - 5, 6, 3, '#ffe14a'); R(x + 13, sy - 4, 4, 1, '#c62f2f'); }
+      x += tw + 3;
+    }
+    R(fx + 4, sy, fw - 8, 2, '#9fb3bd'); R(fx + 4, sy + 2, fw - 8, 3, '#ffffff');
+    for (let tx = fx + 12; tx < fx + fw - 14; tx += 28) { R(tx, sy + 2, 12, 3, '#ffe14a'); R(tx + 2, sy + 3, 8, 1, '#a07a00'); }
+  });
+  for (let y = 57; y < 166; y++) { const k = (y - 57) * .25; R(fx + 30 + k, y, 2, 1, '#ffffff44'); R(fx + 140 + k, y, 3, 1, '#ffffff33'); }
+  R(152, 33, 176, 14, '#c62f2f'); R(153, 34, 174, 12, '#1f2a4a');
+  g.fillStyle = '#f6f2e6'; g.fillText('FRESH SUSHI ALL DAY', 240, 36);
+
+  // ---- snacks + ramune (right) ----
+  R(364, 58, 62, 110, '#5d667d'); R(366, 60, 58, 108, '#d7dbe4');
+  const bagCols = ['#e63946', '#f4a261', '#2a9d8f', '#e9c46a', '#8e44ad', '#ff7aa2', '#3a86ff', '#2b2d42'];
+  [86, 112, 138].forEach((sy, row) => {
+    let x = 368;
+    while (x < 420) {
+      if (row === 2) {
+        if (r() < .5) { R(x, sy - 16, 5, 14, '#a8dff0'); R(x + 1, sy - 19, 3, 3, '#a8dff0'); R(x + 1, sy - 21, 3, 2, pickR(r, ['#3a86ff', '#e63946', '#2a9d8f'])); R(x + 1, sy - 14, 1, 10, '#e8f8ff'); R(x, sy - 10, 5, 4, '#3a86ff'); R(x + 2, sy - 17, 1, 1, '#ffffff'); x += 7; }
+        else { const c = pickR(r, bagCols); R(x, sy - 12, 6, 12, c); R(x, sy - 12, 6, 1, '#cfcfcf'); R(x + 1, sy - 10, 1, 8, shade(c, 1.4)); R(x, sy - 7, 6, 2, '#fff'); x += 8; }
+      } else {
+        const bw = 9 + Math.floor(r() * 3), bh = 14 + Math.floor(r() * 6), c = pickR(r, bagCols);
+        if (x + bw > 423) break;
+        R(x, sy - bh, bw, bh, c); R(x, sy - bh, bw, 2, shade(c, 1.3)); R(x, sy - bh + 1, bw, 1, shade(c, .8));
+        R(x + bw - 2, sy - bh + 2, 2, bh - 2, shade(c, .75));
+        R(x + 2, sy - Math.round(bh * .55), bw - 4, 4, '#fff'); R(x + 3, sy - Math.round(bh * .55) + 1, bw - 6, 2, shade(c, .9));
+        x += bw + 1;
+      }
+    }
+    R(366, sy, 58, 2, '#8a93a8'); R(366, sy, 58, 1, '#b8c0d0');
+  });
+  R(366, 140, 58, 28, '#c8cdd8');
+  for (let x = 370; x < 420; x += 9) { R(x, 148, 7, 18, '#fde58a'); R(x, 148, 7, 2, '#c62f2f'); R(x + 1, 154, 5, 5, pickR(r, ['#f47a3c', '#86b84a', '#b51f3a'])); }
+  R(366, 166, 58, 2, '#8a93a8');
+
+  // ---- wishing tree + register (far right) ----
+  R(450, 92, 3, 60, '#6b4226'); R(451, 92, 1, 60, '#8a5a3b');
+  [[448, 82, 16, 13], [438, 92, 10, 8], [462, 90, 10, 9], [452, 70, 11, 10], [442, 78, 8, 7]].forEach(([x, y, rx, ry]) => {
+    for (let yy = -ry; yy <= ry; yy++) for (let xx = -rx; xx <= rx; xx++)
+      if ((xx / rx) ** 2 + (yy / ry) ** 2 <= 1) R(x + xx, y + yy, 1, 1, yy < -ry * .3 && xx < 0 ? '#7cc05a' : (xx + yy * 2) % 5 === 0 ? '#3f7a2e' : '#57a043');
+  });
+  const strip = ['#ff7aa2', '#ffe14a', '#6ec6ff', '#b28dff', '#ff9f43', '#ffffff', '#7be495'];
+  for (let i = 0; i < 16; i++) {
+    const sx = 434 + Math.floor(r() * 34), sy = 68 + Math.floor(r() * 30);
+    R(sx, sy, 1, 2, '#e8e8e8'); R(sx - 1, sy + 2, 3, 7, pickR(r, strip)); R(sx - 1, sy + 2, 1, 7, '#ffffff55');
+  }
+  R(432, 140, 40, 28, '#3a4466'); R(434, 142, 36, 14, '#232c48'); R(436, 144, 32, 10, '#7be495'); R(438, 146, 18, 2, '#2f6b3f'); R(438, 150, 10, 2, '#2f6b3f');
+  R(434, 158, 36, 8, '#4d5a85'); for (let k = 0; k < 6; k++) R(436 + k * 6, 160, 4, 4, '#c8cdd8');
+
+  // ---- counter + glass display case ----
+  R(0, 168, W, 3, '#e8c196'); R(0, 171, W, 7, '#c99a6b');
+  for (let x = 0; x < W; x++) if (r() < .15) R(x, 172 + Math.floor(r() * 5), 3, 1, '#b5845a');
+  R(0, 178, W, 2, '#6e4428');
+  R(0, 180, W, 120, '#1f2a4a');
+  for (let y = 182; y < 298; y++) { const t = (y - 182) / 116; R(4, y, 354, 1, t < .1 ? '#eef9fb' : t < .5 ? '#d6eef4' : '#c8e4ec'); }
+  R(4, 182, 354, 1, '#ffffff');
+  for (let i = 1; i < 6; i++) R(4 + i * 59, 184, 1, 112, '#aac8d4');
+  for (let y = 184; y < 296; y++) { const k = (y - 184) * .3; R(20 + k, y, 2, 1, '#ffffff55'); R(200 + k, y, 3, 1, '#ffffff40'); }
+  R(362, 182, 114, 116, '#2d3756'); R(364, 184, 110, 112, '#f2e4c9'); R(364, 184, 110, 3, '#c62f2f');
+}
+
+// ---------- sound ----------
+let ac;
+function beep(f, d = 0.08, type = 'square', v = 0.04, slide = 0) {
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+    o.type = type; o.frequency.setValueAtTime(f, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(f * slide, t + d);
+    g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+    o.connect(g).connect(ac.destination); o.start(t); o.stop(t + d);
+  } catch (e) {}
+}
+const sfx = {
+  pick: () => beep(660, 0.06),
+  serve: () => { beep(784, 0.08); setTimeout(() => beep(1046, 0.12), 80); setTimeout(() => beep(1318, 0.14, 'triangle'), 160); },
+  wrong: () => beep(180, 0.2, 'sawtooth', 0.04, 0.6),
+  toss: () => beep(300, 0.12, 'triangle', 0.05, 0.4),
+  leave: () => beep(220, 0.35, 'square', 0.04, 0.5),
+  bell: () => { beep(1568, 0.25, 'triangle', 0.05); setTimeout(() => beep(1568, 0.3, 'triangle', 0.04), 120); },
+};
+
+// ---------- game state ----------
+const SLOTS = [80, 240, 392];
+const SHIFT = 90;
+const CASE_X = 4, CELL = 59, CASE_Y = 182;
+let mode = 'title', money = 0, hearts = 3, time = SHIFT, elapsed = 0, tray = [], custs = [null, null, null];
+let spawnT = 0, floats = [], served = 0, streak = 0, flash = {}, pseed = 1;
+let best = 0; try { best = +localStorage.getItem('yama-best') || 0; } catch (e) {}
+let mx = -1, my = -1;
+
+function start() {
+  mode = 'play'; money = 0; hearts = 3; time = SHIFT; elapsed = 0; tray = [];
+  custs = [null, null, null]; spawnT = 0.6; floats = []; served = 0; streak = 0; flash = {};
+  sfx.bell();
+}
+const float = (x, y, txt, col) => floats.push({ x, y, txt, col, t: 0 });
+
+function spawn() {
+  const free = [0, 1, 2].filter(i => !custs[i]);
+  if (!free.length) return;
+  const slot = pick(free);
+  const maxLen = elapsed < 20 ? 1 : elapsed < 50 ? 2 : 3;
+  const len = 1 + Math.floor(Math.random() * maxLen);
+  const order = Array.from({ length: len }, () => Math.floor(Math.random() * ITEMS.length));
+  const maxP = Math.max(9, 20 - elapsed * 0.12) + len * 3;
+  custs[slot] = { slot, x: -24, tx: SLOTS[slot], state: 'in', order, p: maxP, maxP, img: makePerson(Date.now() + pseed++ * 977), mood: null, moodT: 0, bob: 0 };
+}
+function addTray(i) {
+  if (tray.length >= 3) { sfx.wrong(); flash.trayFull = 0.3; return; }
+  tray.push(i); flash['i' + i] = 0.15; sfx.pick();
+}
+function serve(slot) {
+  const c = custs[slot];
+  if (!c || c.state !== 'wait') return;
+  if (!tray.length) { flash.trayFull = 0.3; return; }
+  if ([...tray].sort().join() === [...c.order].sort().join()) {
+    const base = c.order.reduce((s, i) => s + ITEMS[i].p, 0);
+    streak++;
+    const tip = Math.ceil((c.p / c.maxP) * 4) + Math.min(streak - 1, 5);
+    money += base + tip; served++;
+    float(c.x, 76, `+$${base + tip}`, '#2e8b57');
+    if (streak > 1) float(c.x, 90, `x${streak} STREAK`, '#e0532f');
+    c.state = 'out'; c.mood = 'happy'; c.moodT = 1.2;
+    tray = []; sfx.serve();
+  } else {
+    c.p -= 3; streak = 0; c.mood = 'huh'; c.moodT = 0.8;
+    float(c.x, 86, 'NOPE', '#c62f2f'); sfx.wrong();
+  }
+}
+function end() {
+  mode = 'over';
+  if (money > best) { best = money; try { localStorage.setItem('yama-best', best); } catch (e) {} }
+  sfx.bell();
+}
+
+function update(dt) {
+  for (const k in flash) flash[k] = Math.max(0, flash[k] - dt);
+  floats.forEach(f => f.t += dt); floats = floats.filter(f => f.t < 1.1);
+  if (mode !== 'play') return;
+  time -= dt; elapsed += dt;
+  if (time <= 0) { time = 0; return end(); }
+  spawnT -= dt;
+  if (spawnT <= 0) { spawn(); spawnT = Math.max(1.4, 4 - elapsed * 0.04) * (0.7 + Math.random() * 0.6); }
+  custs.forEach((c, i) => {
+    if (!c) return;
+    c.moodT -= dt; if (c.moodT <= 0 && c.state !== 'out') c.mood = null;
+    if (c.state === 'in') {
+      c.x += 120 * dt; c.bob += dt * 14;
+      if (c.x >= c.tx) { c.x = c.tx; c.state = 'wait'; }
+    } else if (c.state === 'wait') {
+      c.p -= dt;
+      if (c.p <= 0) {
+        c.state = 'out'; c.mood = 'angry'; c.moodT = 2; hearts--; streak = 0;
+        float(c.x, 84, 'HMPH!', '#c62f2f'); sfx.leave();
+        if (hearts <= 0) end();
+      }
+    } else {
+      c.x += 140 * dt; c.bob += dt * 14;
+      if (c.x > W + 30) custs[i] = null;
+    }
+  });
+}
+
+// ---------- drawing ----------
+function drawHUD() {
+  rect(0, 0, W, 20, '#1f2a4a'); rect(0, 19, W, 1, '#c62f2f');
+  mountainLogo(ctx, 13, 4, 12);
+  text('yama', 30, 6, '#f6f2e6', 8, 'left', '#0b0f1c');
+  text('WEST L.A.', 72, 6, '#7b8bb8', 8);
+  if (mode !== 'title') {
+    text('$' + money, 190, 6, '#ffd75a', 8, 'left', '#0b0f1c');
+    const t = Math.ceil(time), m = Math.floor(t / 60), s = String(t % 60).padStart(2, '0');
+    text(`${m}:${s}`, 290, 6, time < 10 ? '#ff6b6b' : '#f6f2e6', 8, 'left', '#0b0f1c');
+    for (let i = 0; i < 3; i++) spr(i < hearts ? HEART : HEART_OFF, 420 + i * 18, 5, 1.2);
+  }
+}
+function drawCustomer(c) {
+  const by = c.state === 'wait' ? 0 : Math.round(Math.abs(Math.sin(c.bob)) * -2);
+  spr(c.img, c.x - 19, 111 + by);
+  if (c.mood === 'happy') spr(HEART, c.x - 6, 98 + by, 1.4);
+  if (c.mood === 'angry') { text('#', c.x + 12, 100, '#c62f2f'); text('!', c.x - 22, 98, '#c62f2f'); }
+  if (c.mood === 'huh') text('?', c.x + 14, 98, '#1f2a4a', 8, 'left', '#fff');
+  if (c.state !== 'wait') return;
+  const n = c.order.length, w = n * 23 + 8, h = 30, x = Math.round(c.x - w / 2), y = 70;
+  const hov = Math.abs(mx - c.x) < 26 && my > 66 && my < 168;
+  const oc = hov ? '#e0532f' : '#1f2a4a';
+  rect(x - 1, y - 1, w + 2, h + 2, oc); rect(x, y, w, h, '#fffdf6'); rect(x, y + h - 2, w, 2, '#eae3d2');
+  for (let k = 0; k < 4; k++) rect(c.x - 3 + k, y + h + 1 + k, 7 - k * 2, 1, oc);
+  rect(c.x - 2, y + h, 5, 1, '#fffdf6'); rect(c.x - 1, y + h + 1, 3, 1, '#fffdf6');
+  c.order.forEach((it, k) => spr(SUSHI_S[it], x + 5 + k * 23, y + 3));
+  const ratio = Math.max(0, c.p / c.maxP);
+  rect(x + 4, y + 21, w - 8, 5, '#3a3a3a');
+  rect(x + 4, y + 21, Math.ceil((w - 8) * ratio), 5, ratio > 0.5 ? '#4caf50' : ratio > 0.25 ? '#f5c33b' : '#e53935');
+  rect(x + 4, y + 21, Math.ceil((w - 8) * ratio), 1, '#ffffff66');
+}
+function drawCase() {
+  ITEMS.forEach((it, i) => {
+    const cx = CASE_X + i * CELL, hov = mode === 'play' && mx >= cx && mx < cx + CELL && my >= CASE_Y && my < 296;
+    if (hov) rect(cx + 1, 184, CELL - 1, 112, '#ffffff55');
+    if (flash['i' + i]) rect(cx + 1, 184, CELL - 1, 112, '#fff6c8');
+    rect(cx + 6, 222, 47, 5, '#141414'); rect(cx + 6, 222, 47, 1, '#3a3a3a'); rect(cx + 46, 218, 4, 5, '#d12a2a'); rect(cx + 46, 218, 1, 1, '#ff7a7a');
+    spr(SUSHI_L[i], cx + 7, 191 - (hov ? 2 : 0));
+    rect(cx + 14, 234, 32, 14, '#ffe14a'); rect(cx + 14, 247, 32, 1, '#c9a52c'); rect(cx + 14, 234, 2, 2, '#c62f2f');
+    text('$' + it.p, cx + 31, 237, '#1f2a4a', 8, 'center');
+    text(it.n, cx + 30, 256, '#3a4466', 8, 'center');
+    text(String(i + 1), cx + 30, 276, '#8aa5b3', 8, 'center');
+  });
+}
+function drawTray() {
+  text('YOUR TRAY', 419, 192, '#1f2a4a', 8, 'center');
+  for (let k = 0; k < 3; k++) {
+    const x = 369 + k * 34, y = 206;
+    rect(x, y, 32, 26, flash.trayFull ? '#e53935' : '#141414');
+    rect(x + 1, y + 1, 30, 24, '#26262a'); rect(x + 1, y + 1, 30, 1, '#3a3a3a');
+    if (tray[k] !== undefined) spr(SUSHI_M[tray[k]], x + 2, y + 3);
+  }
+  const tot = tray.reduce((s, i) => s + ITEMS[i].p, 0);
+  text('TOTAL $' + tot, 419, 240, '#8a5a3b', 8, 'center');
+  const hov = mx >= 381 && mx < 457 && my >= 254 && my < 270;
+  rect(381, 254, 76, 16, hov ? '#e0532f' : '#c62f2f'); rect(381, 269, 76, 1, '#7d1d1d'); rect(381, 254, 76, 1, '#ff7a6a');
+  text('TOSS', 419, 258, '#fff', 8, 'center');
+  text('X / BKSP', 419, 280, '#b59d7a', 8, 'center');
+}
+function panel(x, y, w, h) {
+  rect(x - 3, y - 3, w + 6, h + 6, '#0b0f1c'); rect(x, y, w, h, '#fffdf6');
+  rect(x, y, w, 4, '#c62f2f'); rect(x, y + h - 3, w, 3, '#eae3d2');
+}
+function drawTitle() {
+  panel(100, 38, 280, 226);
+  mountainLogo(ctx, 240, 52, 30);
+  rect(196, 82, 89, 2, '#1f2a4a');
+  text('yama', 240, 92, '#1f2a4a', 32, 'center', '#e8c9a0');
+  text('PIXEL SUSHI COUNTER', 240, 134, '#c62f2f', 8, 'center');
+  text('UNOFFICIAL FAN GAME', 240, 148, '#8aa5b3', 8, 'center');
+  text('Pick sushi from the case,', 240, 170, '#3a4466', 8, 'center');
+  text('then click the customer', 240, 182, '#3a4466', 8, 'center');
+  text('to hand over the tray.', 240, 194, '#3a4466', 8, 'center');
+  text('KEYS: 1-6 PICK  A S D SERVE', 240, 212, '#8aa5b3', 8, 'center');
+  if (Math.floor(performance.now() / 500) % 2) text('CLICK TO OPEN SHOP', 240, 232, '#e0532f', 8, 'center');
+  if (best) text('BEST $' + best, 240, 248, '#b58a00', 8, 'center');
+}
+function drawOver() {
+  panel(130, 56, 220, 180);
+  mountainLogo(ctx, 240, 70, 18);
+  text(hearts <= 0 ? 'SHOP CLOSED!' : 'CLOSING TIME!', 240, 100, '#1f2a4a', 8, 'center');
+  text('Served   ' + served, 240, 124, '#3a4466', 8, 'center');
+  text('Earned   $' + money, 240, 140, '#2e8b57', 8, 'center');
+  text((money >= best && money > 0 ? 'NEW BEST! ' : 'BEST ') + '$' + best, 240, 160, '#c62f2f', 8, 'center');
+  text('arigatou!', 240, 182, '#8a5a3b', 8, 'center');
+  if (Math.floor(performance.now() / 500) % 2) text('CLICK TO PLAY AGAIN', 240, 210, '#e0532f', 8, 'center');
+}
+function draw() {
+  ctx.drawImage(BG, 0, 0);
+  custs.forEach(c => c && drawCustomer(c));
+  ctx.drawImage(BG, 0, 168, W, 132, 0, 168, W, 132);
+  drawCase(); drawTray(); drawHUD();
+  floats.forEach(f => text(f.txt, f.x, f.y - f.t * 22, f.col, 8, 'center', '#fffdf6'));
+  if (mode === 'title') drawTitle();
+  if (mode === 'over') drawOver();
+}
+
+// ---------- input ----------
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
+}
+cv.addEventListener('pointermove', e => { [mx, my] = pos(e); });
+cv.addEventListener('pointerleave', () => { mx = my = -1; });
+cv.addEventListener('pointerdown', e => {
+  const [x, y] = pos(e); mx = x; my = y;
+  if (mode !== 'play') { start(); return; }
+  if (y >= CASE_Y && y < 296 && x >= CASE_X && x < CASE_X + CELL * 6) return addTray(Math.floor((x - CASE_X) / CELL));
+  if (x >= 381 && x < 457 && y >= 254 && y < 270) { tray = []; sfx.toss(); return; }
+  if (y > 66 && y < 168) SLOTS.forEach((sx, i) => { if (Math.abs(x - sx) < 26) serve(i); });
+});
+addEventListener('keydown', e => {
+  if (mode !== 'play') { if (e.key === 'Enter' || e.key === ' ') start(); return; }
+  const n = +e.key; if (n >= 1 && n <= 6) addTray(n - 1);
+  const k = e.key.toLowerCase();
+  if (k === 'a') serve(0); if (k === 's') serve(1); if (k === 'd') serve(2);
+  if (k === 'x' || e.key === 'Backspace') { tray = []; sfx.toss(); }
+});
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+Promise.race([document.fonts ? document.fonts.load(`8px ${FONT}`) : 0, new Promise(r => setTimeout(r, 1500))])
+  .catch(() => {}).finally(() => { drawBG(); requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
